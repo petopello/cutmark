@@ -4,7 +4,7 @@
    screen and nothing is uploaded. Original idea: https://github.com/trapple/yt-clip (MIT). */
 (() => {
   'use strict';
-  const ID = 'cutmark';
+  const ID = 'cutmark', HOME = 'https://petopello.github.io/cutmark/';
   const running = document.getElementById(ID);
   if (running) { running.dispatchEvent(new Event(ID + '-close')); return; }
 
@@ -29,6 +29,7 @@
     if (!p.length || p.length > 3 || p.some((x) => !/^\d+(\.\d+)?$/.test(x))) return null;
     return p.reduce((a, x) => a * 60 + parseFloat(x), 0);
   };
+  const EPS = 0.0005;
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
   /* ---------- panel ---------- */
@@ -58,7 +59,7 @@
     const v = findVideo(); if (job || !v) return;
     const s = toSeconds(i.value), top = isFinite(v.duration) ? v.duration : Infinity;
     const x = clamp(Math.round(((s === null ? v.currentTime : s) + d) * 10) / 10, 0, top);
-    i.value = toText(x); clearInterval(previewTimer); v.pause(); v.currentTime = x; changed();
+    i.value = toText(x); stopPreview(); v.pause(); v.currentTime = x; changed();
   };
   /* "start here" button, field and fine-tuning buttons */
   const timeGroup = (text, name) => {
@@ -77,10 +78,16 @@
   const format = el('select', BUTTON + 'padding:0 8px;');
   format.setAttribute('aria-label', t('Format', 'Formato'));
   for (const [value, text] of [['', t('Original format', 'Formato original')], [9 / 16, t('Vertical 9:16', 'Vertical 9:16')], [1, t('Square 1:1', 'Cuadrado 1:1')]]) { const o = el('option', '', text); o.value = value; format.append(o); }
-  format.onchange = () => { ratio = parseFloat(format.value) || null; placeCrop(); summary(); };
+  format.onchange = () => { ratio = parseFloat(format.value) || null; placeCrop(); summary(); remember(); };
+  const brandLink = () => {
+    const a = el('a', 'margin-left:auto;display:flex;gap:6px;align-items:center;color:#ddd;text-decoration:none;font:600 13px system-ui,sans-serif;'), NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '7 5 54 54'); svg.setAttribute('width', 18); svg.setAttribute('height', 18); svg.setAttribute('aria-hidden', 'true');
+    for (const d of ['M18 6h28a4 4 0 0 1 4 4v14.5L14 37V10a4 4 0 0 1 4-4z', 'M18 43.5 54 31v25.2a2 2 0 0 1-3.2 1.6L36 46.8 21.2 57.8A2 2 0 0 1 18 56.2z']) { const p = document.createElementNS(NS, 'path'); p.setAttribute('d', d); p.setAttribute('fill', '#f97316'); svg.append(p); }
+    a.href = HOME; a.target = '_blank'; a.rel = 'noopener'; a.append(svg, 'cutmark'); return a;
+  };
   const row1 = row(), row2 = row();
   row1.append(startGroup, endGroup, button('▶ ' + t('Preview', 'Ver'), () => preview()), bAdd);
-  row2.append(bRecord, format, button(t('Copy source link', 'Copiar enlace'), () => copyLink()), button(t('Close', 'Cerrar'), () => close()));
+  row2.append(bRecord, format, button(t('Copy source link', 'Copiar enlace'), () => copyLink()), button(t('Close', 'Cerrar'), () => close()), brandLink());
   panel.append(row1, list, row2, status);
   /* keep the site from reading what is typed in the panel as keyboard shortcuts */
   const quiet = (e) => { for (const type of ['keydown', 'keyup', 'keypress']) e.addEventListener(type, (x) => x.stopPropagation()); };
@@ -101,11 +108,12 @@
     const k = w / ratio; return [0, (h - k) * pos, w, k];
   };
   const placeCrop = () => {
-    const v = findVideo(), on = !!(ratio && v && v.videoWidth); shade.style.display = on ? 'block' : 'none'; if (!on) return;
+    const v = findVideo(), on = !!((ratio || subs) && v && v.videoWidth); shade.style.display = on ? 'block' : 'none'; if (!on) return;
     const r = v.getBoundingClientRect(), k = Math.min(r.width / v.videoWidth, r.height / v.videoHeight), w = v.videoWidth * k, h = v.videoHeight * k;
     const [x, y, cw, ch] = cropOf(w, h, crop), px = (s, o) => { for (const n in o) s[n] = o[n] + 'px'; };
     px(shade.style, { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h });
-    px(frameBox.style, { left: x, top: y, width: cw, height: ch }); grip.style.pointerEvents = job ? 'none' : 'auto';
+    px(frameBox.style, { left: x, top: y, width: cw, height: ch }); grip.style.pointerEvents = job || !ratio ? 'none' : 'auto';
+    frameBox.style.borderColor = ratio ? '#fff' : 'transparent'; frameBox.style.boxShadow = ratio ? '0 0 0 9999px rgba(0,0,0,.55)' : 'none'; frameBox.tabIndex = ratio ? 0 : -1;
   };
   const slack = () => { const s = shade.getBoundingClientRect(), f = frameBox.getBoundingClientRect(); return s.width - f.width > s.height - f.height ? ['clientX', s.width - f.width] : ['clientY', s.height - f.height]; };
   grip.onpointerdown = (e) => {
@@ -116,18 +124,252 @@
     addEventListener('pointermove', onMove, true); addEventListener('pointerup', onUp, true); addEventListener('pointercancel', onUp, true);
   };
   frameBox.onkeydown = (e) => { const d = { ArrowLeft: -0.02, ArrowUp: -0.02, ArrowRight: 0.02, ArrowDown: 0.02 }[e.key]; if (d && !job) { e.preventDefault(); crop = clamp(crop + d, 0, 1); placeCrop(); changed(); } };
-  const cropTimer = setInterval(placeCrop, 150);
+  let beat = 0;
+  const cropTimer = setInterval(() => { if (job) return; if (++beat % 3 === 0) placeCrop(); if (subs) showCaptions(); }, 50);
   addEventListener('scroll', placeCrop, { capture: true, passive: true });
   document.body.append(shade, panel);
+
+  /* ---------- subtitles, drawn into the picture ---------- */
+  /* words: { t, e, w } = start, end and text of every word of the video. Corrections are written here, so they stay if the clip moves */
+  let subs = '', words = [], wordsKey = '', version = 0, captionsWereOn = false; const hiddenTracks = [];
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  /* sound descriptions, notes and speaker marks are not shown */
+  const NO_SPACES = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff]/, RIGHT_TO_LEFT = /[\u0590-\u08ff]/;
+  /* Japanese, Chinese, Thai... do not put spaces between words */
+  const segments = (text) => {
+    if (!NO_SPACES.test(text) || text.length < 5 || !window.Intl || !Intl.Segmenter) return [text];
+    const l = []; for (const x of new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text)) { if (x.isWordLike || !l.length) l.push(x.segment); else l[l.length - 1] += x.segment; } return l;
+  };
+  const tokens = (text) => text.replace(/\[[^\]]*\]|<[^>]*>|[♪♫\u200b-\u200f\ufeff]|>>/g, ' ').replace(/(^|\n)\s*[-–]\s*/g, ' ').split(/\s+/).filter(Boolean).flatMap(segments);
+  /* automatic subtitles write down every "uh" and "eh". By language, because "um" and "em" are real words in others */
+  const FILLERS = { en: /^(?:u+h+|u+h*m+|h*m{2,})[.,…]*$/i, es: /^(?:e+h+|e+h*m+|h*m{2,})[.,…]*$/i };
+  const finish = (l) => { l.sort((x, y) => x.t - y.t); l.forEach((x, i) => { x.e = Math.min(i + 1 < l.length ? Math.max(l[i + 1].t, x.t + 0.02) : Infinity, x.t + 0.35 + x.w.length * 0.06); }); return l; };
+  const spread = (list, from, to) => {
+    const sizes = list.map((w) => w.length + 2), all = sizes.reduce((x, y) => x + y, 0); let at = 0;
+    return list.map((w, i) => { const x = { t: from + (to - from) * at / all, w }; at += sizes[i]; return x; });
+  };
+  /* automatic subtitles have the time of each word. In the others only the phrase has one, so it is shared out among its words */
+  const parseCaptions = (events, language) => finish(events.flatMap((ev) => {
+    if (!ev.segs) return [];
+    const t0 = ev.tStartMs / 1000, filler = FILLERS[(language || '').slice(0, 2)];
+    if (ev.segs.some((s) => s.tOffsetMs)) return ev.segs.flatMap((s) => tokens(s.utf8 || '').filter((w) => !filler || !filler.test(w)).map((w, i) => ({ t: t0 + (s.tOffsetMs || 0) / 1000 + i * 0.05, w })));
+    const l = tokens(ev.segs.map((s) => s.utf8 || '').join(''));
+    return spread(l, t0, t0 + Math.min((ev.dDurationMs || 2000) / 1000, l.join(' ').length * 0.085 + 0.2));
+  }));
+  const captionButton = () => document.querySelector('.ytp-subtitles-button');
+  const captionsOn = () => { const b = captionButton(); return !!b && b.getAttribute('aria-pressed') === 'true'; };
+  /* reads the subtitles that the YouTube player loads, in the language chosen there */
+  const youtubeCaptions = async (p, id) => {
+    const info = p.getPlayerResponse && p.getPlayerResponse(), listed = info && info.captions && info.captions.playerCaptionsTracklistRenderer;
+    if (info && info.videoDetails && info.videoDetails.videoId === id && !(listed && (listed.captionTracks || []).length)) return null;
+    const seen = [], look = new PerformanceObserver((l) => { for (const e of l.getEntries()) if (/\/api\/timedtext/.test(e.name)) seen.push(e.name); });
+    look.observe({ type: 'resource', buffered: true });
+    try {
+      if (!captionsOn() && p.toggleSubtitlesOn) p.toggleSubtitlesOn();
+      const tried = new Set();
+      for (let i = 0; i < 30; i++) {
+        if (i % 10 === 3) try { p.setOption('captions', 'reload', true); } catch (e) { /* the module is still loading */ }
+        await pause(200);
+        const now = p.getOption && p.getOption('captions', 'track'), to = now && now.translationLanguage && now.translationLanguage.languageCode;
+        for (const link of seen.slice().reverse()) {
+          const u = new URL(link), q = u.searchParams;
+          if (tried.has(link) || q.get('v') !== id || (now && now.languageCode && (q.get('lang') !== now.languageCode || (q.get('tlang') || '') !== (to || '')))) continue;
+          tried.add(link); q.set('fmt', 'json3');
+          try { const l = parseCaptions((await (await fetch(u)).json()).events, q.get('tlang') || q.get('lang')); if (l.length) return [l, id + '/' + q.get('lang') + '/' + (q.get('tlang') || '')]; } catch (e) { /* empty answer: ask again */ }
+        }
+      }
+    } finally { look.disconnect(); }
+    return null;
+  };
+  /* other sites: subtitles that the video itself carries */
+  const nativeCaptions = (v) => {
+    const l = [...((v && v.textTracks) || [])].filter((x) => x.cues && x.cues.length), track = l.find((x) => x.mode === 'showing') || l[0];
+    return track ? [parseCaptions([...track.cues].map((c) => ({ tStartMs: c.startTime * 1000, dDurationMs: (c.endTime - c.startTime) * 1000, segs: [{ utf8: c.text }] }))), location.href + track.language] : null;
+  };
+  const loadCaptions = async () => {
+    const p = player(), wereOn = captionsOn(); let got = null;
+    do {
+      /* during an ad the player only gives the subtitles of the ad */
+      while (adShowing()) { say(t('Waiting for the ad to finish to read the subtitles…', 'Esperando a que termine el anuncio para leer los subtítulos…')); await pause(400); if (!panel.isConnected) return false; }
+      say(t('Reading the subtitles…', 'Leyendo los subtítulos…')); const id = videoId();
+      got = p && p.setOption && id && captionButton() ? await youtubeCaptions(p, id) : nativeCaptions(findVideo());
+    } while (!got && adShowing());
+    /* they are drawn by the crop frame from now on, so the ones of the player are hidden */
+    if (p && captionsOn() && p.toggleSubtitles) { captionsWereOn = captionsWereOn || wereOn; p.toggleSubtitles(); }
+    if (!got || !panel.isConnected) return false;
+    if (!p) for (const x of findVideo().textTracks) if (x.mode === 'showing') { x.mode = 'hidden'; hiddenTracks.push(x); }
+    if (got[1] !== wordsKey) { [words, wordsKey] = got; version++; }
+    return true;
+  };
+
+  /* index of the first word of a clip and how many it has */
+  const wordRange = (a, b) => { let i = words.findIndex((x) => x.t >= a - 0.08); if (i < 0) i = words.length; let n = 0; while (i + n < words.length && words[i + n].t < b - 0.05) n++; return [i, n]; };
+  /* puts a corrected text in the place of some words, keeping the time of the ones that have not changed */
+  const retime = (old, text, a, b) => {
+    const fresh = text.split(/\s+/).filter(Boolean), plain = (x) => x.toLowerCase().normalize('NFD').replace(/[^\p{L}\p{N}]/gu, '') || x;
+    const n = old.length, m = fresh.length, A = old.map((x) => plain(x.w)), B = fresh.map(plain), out = [];
+    if (n * m > 9e6) return finish(spread(fresh, a, b));
+    const best = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) best[i][j] = A[i] === B[j] ? best[i + 1][j + 1] + 1 : Math.max(best[i + 1][j], best[i][j + 1]);
+    let gi = 0, gj = 0;
+    /* fresh[gj..j) takes the place of old[gi..i) */
+    const fillGap = (i, j) => {
+      const l = fresh.slice(gj, j); if (!l.length) return;
+      if (l.length === i - gi) { l.forEach((w, k) => out.push({ t: old[gi + k].t, w })); return; }
+      const before = out[out.length - 1], to = i < n ? old[i].t : i > gi ? old[i - 1].e : b;
+      let from = i > gi ? old[gi].t : before ? old[gi - 1].e : a; if (to - from < 0.12 * l.length) from = Math.max(before ? before.t + 0.05 : a, to - 0.12 * l.length);
+      out.push(...spread(l, from, Math.max(to, from + 0.02 * l.length)));
+    };
+    for (let i = 0, j = 0; ;) {
+      if (i === n || j === m) { fillGap(n, m); break; }
+      if (A[i] === B[j]) { fillGap(i, j); out.push({ t: old[i].t, w: fresh[j] }); gi = ++i; gj = ++j; } else if (best[i + 1][j] >= best[i][j + 1]) i++; else j++;
+    }
+    return finish(out);
+  };
+
+  const FONT = '"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif';
+  const fontSize = (W, H) => Math.round(W * (W < H ? 0.078 : W === H ? 0.062 : 0.036) * (subs === 'single' ? 1.4 : 1));
+  /* bottom edge of the subtitles: in vertical video the apps cover the lower third with the name, the text and the sound */
+  const lift = {}, baseOf = () => lift[ratio] || (ratio && ratio < 1 ? 0.645 : 0.92);
+  const styleOf = (g, W, H) => { const size = fontSize(W, H); g.font = '800 ' + size + 'px ' + FONT; return { size, max: W * (W < H ? 0.78 : 0.86), gap: g.measureText(' ').width * (words.length && NO_SPACES.test(words[0].w) ? 0.3 : 1.35) }; };
+  /* groups the words of a clip into captions of one or two lines: { t, e, lines } */
+  const layCaptions = (g, a, b, W, H) => {
+    const { max, gap } = styleOf(g, W, H), [i0, n] = wordRange(a, b), out = [];
+    const most = subs === 'words' ? 5 : 99, wide = (l) => l.reduce((s, x) => s + x.width, 0) + gap * (l.length - 1);
+    /* one line if it fits; if not, the two most even ones */
+    const wrap = (l) => {
+      if (wide(l) <= max) return [l];
+      let pick = null; for (let k = 1; k < l.length; k++) { const w = Math.max(wide(l.slice(0, k)), wide(l.slice(k))); if (w <= max && (!pick || w < pick[0])) pick = [w, k]; }
+      return pick ? [l.slice(0, pick[1]), l.slice(pick[1])] : null;
+    };
+    let now = [];
+    const close = () => { if (now.length) out.push({ t: now[0].t, e: now[now.length - 1].e + 0.25, lines: (wrap(now) || [now]).map((l) => ({ l, width: wide(l) })) }); now = []; };
+    /* one word at a time looks better without commas, full stops and quotes */
+    const bare = (w) => (subs === 'single' && w.replace(/^["'«“‘(]+|["'»”’).,;:、。，]+$/g, '')) || w;
+    const all = words.slice(i0, i0 + n).map((x) => { const w = bare(x.w); return { ...x, w, stop: /[.,;:!?…。、！？]["'»”’)]*$/.test(x.w), t: Math.max(x.t, a), width: g.measureText(w).width }; });
+    all.forEach((y, i) => {
+      const last = now[now.length - 1];
+      /* one word at a time: those too short to be read stay with the next one */
+      if (last && (subs === 'single' ? y.t - now[0].t >= 0.2 - EPS || last.stop || wide([...now, y]) > max : y.t - last.e > 0.6 || /[.!?…]["»”)]*$/.test(last.w) || now.length >= most || !wrap([...now, y]))) close();
+      now.push(y);
+    });
+    close(); out.forEach((c, i) => { const next = out[i + 1]; if (next && (c.e > next.t || next.t - c.e < 0.35)) c.e = next.t; });
+    /* no blink between clips: the first and the last one reach the edges if they are near */
+    if (out.length) { const last = out[out.length - 1]; if (out[0].t - a < 0.35) out[0].t = a; if (b - last.e < 0.35) last.e = b; }
+    return out;
+  };
+  /* returns the box that the caption takes: [x, y, width, height] */
+  const drawCaptions = (g, captions, s, W, H) => {
+    const c = captions.find((x) => s >= x.t - EPS && s < x.e); if (!c) return null;
+    const { size, max, gap } = styleOf(g, W, H), widest = Math.max(...c.lines.map((x) => x.width)), n = c.lines.length;
+    /* a word wider than the picture shrinks; one word at a time comes in with a small jump */
+    const fit = Math.min(1, max / widest), pop = subs === 'single' ? Math.min(1, 0.8 + 0.2 * (s - c.t + 0.04) / 0.1) : 1, k = fit * pop;
+    const high = size * (subs === 'words' ? 1.36 : 1.24), tall = n * high * fit, bottom = clamp(H * baseOf(), tall, H * 0.985);
+    g.save(); g.translate(W / 2, bottom - tall / 2); g.scale(k, k);
+    g.textBaseline = 'middle'; g.textAlign = 'left'; g.direction = RIGHT_TO_LEFT.test(c.lines[0].l[0].w) ? 'rtl' : 'ltr'; g.lineJoin = 'round'; g.lineWidth = size * 0.2; g.strokeStyle = 'rgba(0,0,0,.92)';
+    let current = subs === 'words' ? c.lines[0].l[0] : null; if (current) for (const x of c.lines.flatMap((l) => l.l)) if (x.t <= s + 0.02) current = x;
+    for (const pass of ['stroke', 'tape', 'fill']) c.lines.forEach((line, i) => {
+      let x = -line.width / 2; const y = (i - (n - 1) / 2) * high;
+      for (const w of RIGHT_TO_LEFT.test(line.l[0].w) ? line.l.slice().reverse() : line.l) {
+        if (pass === 'tape') { if (w === current) tape(g, x, y, w.width, size); }
+        else if (pass === 'stroke') g.strokeText(w.w, x, y);
+        else { g.fillStyle = '#fff'; g.fillText(w.w, x, y); }
+        x += w.width + gap;
+      }
+      if (pass === 'tape' && subs === 'single') tape(g, x - gap - line.width, y, line.width, size);
+    });
+    g.restore(); return [(W - widest * fit) / 2, bottom - tall, widest * fit, tall];
+  };
+  /* the current word goes on a piece of orange tape with its ends cut at an angle, like the logo */
+  const tape = (g, x, y, w, size) => {
+    const p = size * 0.13, h = size * 0.6, cut = size * 0.17;
+    g.fillStyle = '#ea580c'; g.beginPath(); g.moveTo(x - p, y - h); g.lineTo(x + w + p + cut, y - h); g.lineTo(x + w + p, y + h); g.lineTo(x - p - cut, y + h); g.closePath(); g.fill();
+  };
+
+  /* preview over the player */
+  const glass = el('canvas', 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;');
+  /* the subtitles can be dragged up or down */
+  const mover = el('div', 'position:absolute;display:none;cursor:ns-resize;touch-action:none;outline-offset:8px;');
+  mover.tabIndex = 0; mover.setAttribute('aria-label', t('Subtitles: drag them up or down or use the arrow keys', 'Subtítulos: arrástralos arriba o abajo o usa las flechas'));
+  frameBox.append(glass, mover);
+  const raise = (to) => { lift[ratio] = clamp(to, 0.08, 0.985); showCaptions(); };
+  mover.onpointerdown = (e) => {
+    if (job || e.button) return;
+    e.preventDefault(); e.stopPropagation(); mover.focus(); const from = e.clientY, p0 = baseOf(), high = frameBox.clientHeight;
+    const onMove = (m) => raise(p0 + (m.clientY - from) / high);
+    const onUp = () => { removeEventListener('pointermove', onMove, true); removeEventListener('pointerup', onUp, true); removeEventListener('pointercancel', onUp, true); remember(); };
+    addEventListener('pointermove', onMove, true); addEventListener('pointerup', onUp, true); addEventListener('pointercancel', onUp, true);
+  };
+  mover.onkeydown = (e) => { const d = { ArrowUp: -0.01, ArrowDown: 0.01 }[e.key]; if (d && !job) { e.preventDefault(); e.stopPropagation(); raise(baseOf() + d); remember(); } };
+  let laid = { key: '', captions: [] };
+  const activeRange = () => { if (selected) return selected; const f = readFields(); return typeof f === 'string' ? null : f; };
+  const showCaptions = () => {
+    const v = findVideo(), k = devicePixelRatio || 1, W = Math.round(frameBox.clientWidth * k), H = Math.round(frameBox.clientHeight * k), on = subs && !job && v && W > 0;
+    if (glass.width !== W || glass.height !== H) { glass.width = W; glass.height = H; }
+    const g = glass.getContext('2d'); g.clearRect(0, 0, W, H); if (!on) { mover.style.display = 'none'; return; }
+    const r = shown || activeRange() || { a: 0, b: Infinity }, key = [subs, version, W, H, r.a, r.b].join();
+    if (laid.key !== key) laid = { key, captions: layCaptions(g, r.a, r.b, W, H) };
+    const box = drawCaptions(g, laid.captions, v.currentTime, W, H); mover.style.display = box ? 'block' : 'none'; if (!box) return;
+    /* the lower strip belongs to the player controls */
+    const [x, y, w, h] = box.map((n) => n / k), low = Math.min(y + h, H / k - 56), top = Math.min(y, low - 22);
+    mover.style.left = x + 'px'; mover.style.top = top + 'px'; mover.style.width = w + 'px'; mover.style.height = low - top + 'px'; mover.style.pointerEvents = 'auto';
+  };
+
+  /* text of the clip, to correct it */
+  const textRow = el('div', 'display:none;flex-direction:column;gap:5px;');
+  const textBox = el('textarea', 'font:14px/1.45 system-ui,sans-serif;width:100%;min-height:58px;max-height:30vh;resize:vertical;padding:7px 9px;border-radius:8px;border:1px solid #555;background:#111;color:#fff;box-sizing:border-box;');
+  textBox.setAttribute('aria-label', t('Subtitles of the clip', 'Subtítulos del tramo'));
+  const textHint = el('div', 'color:#aaa;font-size:12px;');
+  textRow.append(textBox, textHint);
+  let editing = null, textTimer = 0;
+  const showText = () => {
+    textRow.style.display = subs ? 'flex' : 'none'; if (!subs) return;
+    const r = activeRange(); clearTimeout(textTimer);
+    editing = r && { a: r.a, b: r.b }; textBox.disabled = !r;
+    if (r) { const [i, n] = wordRange(r.a, r.b); textBox.value = words.slice(i, i + n).map((x) => x.w).join(' '); } else textBox.value = '';
+    textBox.placeholder = r ? t('Nobody speaks here.', 'Aquí no habla nadie.') : clips.length ? t('Click a clip to see its text.', 'Pulsa un tramo para ver su texto.') : t('Set the start and the end to see the text.', 'Marca el inicio y el fin para ver el texto.');
+    textHint.textContent = r ? t('Correct it here: the timing adjusts itself. If the subtitles cover something drag them up or down on the video.', 'Corrígelo aquí: los tiempos se ajustan solos. Si el subtítulo tapa algo arrástralo arriba o abajo sobre el vídeo.') : '';
+  };
+  const saveText = () => {
+    clearTimeout(textTimer); if (!editing || job) return;
+    const [i, n] = wordRange(editing.a, editing.b), old = words.slice(i, i + n); if (old.map((x) => x.w).join(' ') === textBox.value.trim().replace(/\s+/g, ' ')) return;
+    words.splice(i, n, ...retime(old, textBox.value, editing.a, editing.b)); version++;
+  };
+  textBox.oninput = () => { clearTimeout(textTimer); textTimer = setTimeout(saveText, 200); };
+  textBox.onblur = saveText;
+  const subsMenu = el('select', BUTTON + 'padding:0 8px;');
+  subsMenu.setAttribute('aria-label', t('Subtitles', 'Subtítulos'));
+  for (const [value, text] of [['', t('No subtitles', 'Sin subtítulos')], ['phrases', t('Plain subtitles', 'Subtítulos normales')], ['words', t('Highlighted word', 'Palabra resaltada')], ['single', t('One word at a time', 'Una palabra cada vez')]]) { const o = el('option', '', text); o.value = value; subsMenu.append(o); }
+  let favourite = '';   /* the style chosen last, even if this video has no subtitles */
+  const useSubs = async (want, quietly) => {
+    if (subsMenu.disabled) return;
+    saveText(); subsMenu.disabled = true; const id = videoId(), ok = !want || await loadCaptions(); subsMenu.disabled = false;
+    if (id !== videoId() || !panel.isConnected) return;
+    subs = ok ? want : ''; subsMenu.value = subs; placeCrop(); showCaptions(); showText();
+    if (ok || quietly) summary(); else say(t('This video has no subtitles that can be read.', 'Este vídeo no tiene subtítulos que se puedan leer.'), WARN);
+  };
+  subsMenu.onchange = () => { favourite = subsMenu.value; remember(); return useSubs(favourite); };
+  /* the format, the style and the height of the subtitles are kept in this browser for the next time */
+  const remember = () => { try { localStorage.setItem(ID, JSON.stringify({ format: format.value, subs: favourite, lift })); } catch (e) { /* blocked by the site */ } };
+  const restore = () => {
+    let last = null; try { last = JSON.parse(localStorage.getItem(ID)); } catch (e) { /* blocked by the site */ } if (!last) return;
+    const known = (menu, x) => ([...menu.options].some((o) => o.value === x) ? x : '');
+    format.value = known(format, last.format); ratio = parseFloat(format.value) || null; favourite = known(subsMenu, last.subs);
+    for (const k in last.lift) if (last.lift[k] > 0 && last.lift[k] < 1) lift[k] = last.lift[k];
+    placeCrop();
+  };
+  row2.insertBefore(subsMenu, format.nextSibling); panel.insertBefore(textRow, status);
 
   /* ---------- clips ---------- */
   const readFields = () => {
     const a = toSeconds(start.value), b = toSeconds(end.value);
     if (a === null || b === null) return t('Set the start and the end.', 'Marca el inicio y el fin.');
-    if (b - a < 0.5) return t('The end must come after the start.', 'El fin tiene que ir después del inicio.');
+    /* one tenth of a second is the smallest step of the fields */
+    if (b - a < 0.099) return t('The end must come after the start.', 'El fin tiene que ir después del inicio.');
     const v = findVideo(), known = v && isFinite(v.duration);
     if (known && a >= v.duration) return t('The start is beyond the end of the video.', 'El inicio está fuera del vídeo.');
-    return { a, b: known ? Math.min(b, v.duration - 0.05) : b, pos: crop };
+    const last = known ? Math.min(b, v.duration - 0.05) : b;
+    return last - a < 0.099 ? t('That is the very end of the video.', 'Eso ya es el final del vídeo.') : { a, b: last, pos: crop };
   };
   const totalOf = (l) => l.reduce((s, c) => s + c.b - c.a, 0);
   const summary = () => {
@@ -135,12 +377,12 @@
     const tips = [];
     if (selected) tips.push(t('Editing the marked clip.', 'Estás editando el tramo marcado.')); else if (clips.length > 1) tips.push(t('Drag the clips to reorder them or click one to edit it.', 'Arrastra los tramos para ordenarlos o pulsa uno para editarlo.'));
     if (ratio) tips.push(t('Drag the frame over the video to choose what is kept. Each clip has its own.', 'Arrastra el marco sobre el vídeo para elegir qué se ve. Cada tramo guarda el suyo.'));
-    say((l.length ? t('Length: ', 'Duración: ') + toText(totalOf(l)) + '. ' : tips.length ? '' : t('Set the start and the end while you watch.', 'Marca el inicio y el fin mientras ves el vídeo.')) + tips.join(' '));
+    say((l.length ? t('Length: ', 'Duración: ') + toText(totalOf(l)) + '. ' : t('Set the start and the end while you watch. ', 'Marca el inicio y el fin mientras ves el vídeo. ')) + tips.join(' '));
   };
   /* a field or the crop frame changed */
   const changed = () => {
     if (selected) { const f = readFields(); if (typeof f === 'string') { say(f, WARN); return; } Object.assign(selected, f); label(); }
-    summary();
+    showText(); summary();
   };
   const label = () => [...list.children].forEach((chip, n) => {
     chip.firstChild.textContent = (n + 1) + '. ' + toText(clips[n].a) + ' – ' + toText(clips[n].b);
@@ -149,9 +391,9 @@
   const fill = (c) => { start.value = c ? toText(c.a) : ''; end.value = c ? toText(c.b) : ''; if (c) crop = c.pos; };
   const select = (c) => {
     if (job) return;
-    selected = c && c !== selected ? c : null; fill(selected); bAdd.textContent = selected ? '✓ ' + t('Done', 'Listo') : ADD;
-    if (selected) { const v = findVideo(); if (v) { clearInterval(previewTimer); v.pause(); v.currentTime = selected.a; } }
-    label(); placeCrop(); summary();
+    saveText(); selected = c && c !== selected ? c : null; fill(selected); bAdd.textContent = selected ? '✓ ' + t('Done', 'Listo') : ADD;
+    if (selected) { const v = findVideo(); if (v) { stopPreview(); v.pause(); v.currentTime = selected.a; } }
+    label(); placeCrop(); showText(); summary();
   };
   /* chips can be dragged with the mouse or moved with the arrow keys; a click or Enter selects them */
   const makeChip = (clip) => {
@@ -196,14 +438,21 @@
   const add = () => {
     if (job) return;
     const f = readFields(); if (typeof f === 'string') { say(f, WARN); return; }
-    clips.push(f); fill(null); render();
+    saveText(); clips.push(f); fill(null); render(); showText();
   };
-  let previewTimer = 0;
+  let previewTimer = 0, shown = null;
+  const stopPreview = () => { clearInterval(previewTimer); shown = null; };
   const preview = () => {
     if (job) return;
-    const f = readFields(), v = findVideo(); if (typeof f === 'string') { say(f, WARN); return; }
-    clearInterval(previewTimer); v.currentTime = f.a; v.play();
-    previewTimer = setInterval(() => { if (v.currentTime >= f.b || v.currentTime < f.a - 1) { clearInterval(previewTimer); if (v.currentTime >= f.b) v.pause(); } }, 40);
+    const f = readFields(), v = findVideo(), all = clips.length && !start.value && !end.value, queue = all ? clips.slice() : [f];
+    if (!v || (!all && typeof f === 'string')) { say(v ? f : t('No video found.', 'No encuentro el vídeo.'), WARN); return; }
+    saveText(); stopPreview();
+    /* with nothing being marked it plays every clip one after another, like the final video */
+    const next = () => {
+      const c = queue.shift(); if (!c) { stopPreview(); v.pause(); return; }
+      if (all) { crop = c.pos; placeCrop(); } shown = c; v.currentTime = c.a; v.play();
+    };
+    next(); previewTimer = setInterval(() => { if (v.seeking) return; if (all && (start.value || end.value)) stopPreview(); else if (v.currentTime >= shown.b || v.ended) next(); else if (v.currentTime < shown.a - 1) stopPreview(); }, 30);
   };
   /* link to the exact moment on YouTube; on other sites, the address of the page */
   const copyLink = async () => {
@@ -284,7 +533,6 @@
   };
 
   /* ---------- recording ---------- */
-  const EPS = 0.0005;
   const sorted = (l) => l.slice().sort((x, y) => x - y);
   const median = (l) => sorted(l)[l.length >> 1], quartile = (l) => sorted(l)[l.length >> 2];
   /* asks YouTube for the best quality up to "limit" lines and returns the lines to expect */
@@ -339,7 +587,8 @@
   let viaCanvas = false;
 
   async function record() {
-    if (selected) select(null);
+    if (subsMenu.disabled) { say(t('The subtitles are still loading. Try again in a moment.', 'Los subtítulos aún se están cargando. Prueba en un momento.'), WARN); return; }
+    saveText(); if (selected) select(null);
     let f = readFields();
     /* whatever is marked counts, even if "add clip" was not clicked */
     if (clips.length && typeof f !== 'string') { add(); f = ''; }
@@ -349,12 +598,12 @@
     if (adShowing()) { say(t('An ad is playing. Wait for it to end and try again.', 'Hay un anuncio. Espera a que termine y vuelve a probar.'), WARN); return; }
     if (!v.captureStream || !window.VideoEncoder || !window.AudioEncoder || !window.MediaStreamTrackProcessor) { say(t('This browser cannot record. Use an up-to-date Chrome or Edge on a computer.', 'Este navegador no puede grabar. Usa Chrome o Edge actualizado en un ordenador.'), ERROR); return; }
 
-    clearInterval(previewTimer);
+    stopPreview();
     const speed = v.playbackRate, closing = [], myCrop = crop;
     let reason = null, retry = false, ctx, capture, reader, ownSeek = false, moved = false;
     const cancel = (m) => { if (reason === null) reason = m; };
     const onSeeking = () => { if (!ownSeek) moved = true; };
-    job = { cancel };
+    job = { cancel }; showCaptions();
     bRecord.textContent = '■ ' + t('Cancel', 'Cancelar');
     /* browsers slow down normal timers in background tabs, but not the audio clock */
     const wait = (sec) => new Promise((ok) => { const o = ctx.createConstantSource(); o.onended = ok; o.start(); o.stop(ctx.currentTime + sec); });
@@ -387,16 +636,17 @@
       const pick = async (C, config, codecs) => { for (const codec of codecs) { const c = { ...config, codec }; try { if ((await C.isConfigSupported(c)).supported) return c; } catch (e) { /* try the next one */ } } throw new Error(t('This browser cannot create MP4 files. Use an up-to-date Chrome or Edge.', 'Este navegador no puede crear MP4. Usa Chrome o Edge actualizado.')); };
       const videoConfig = await pick(VideoEncoder, { width: W, height: H, bitrate: lines > 800 ? 10e6 : lines > 500 ? 6e6 : 3e6, framerate: 30, latencyMode: 'quality', avc: { format: 'avc' } }, ['avc1.64002a', 'avc1.640028', 'avc1.4d0028', 'avc1.42e028']);
       const audioConfig = await pick(AudioEncoder, { sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 }, ['mp4a.40.2', 'opus']);
-      const canvas = viaCanvas || ratio ? new OffscreenCanvas(W, H) : null, brush = canvas && canvas.getContext('2d');
+      const canvas = viaCanvas || ratio || subs ? new OffscreenCanvas(W, H) : null, brush = canvas && canvas.getContext('2d');
       if (brush) brush.imageSmoothingQuality = 'high';
+      let captions = null;
       const makeVideoEncoder = () => {
         const self = { chunks: [], avcC: null, color: {} };
         self.codec = new VideoEncoder({
           output: (c, m) => { const d = m && m.decoderConfig; if (d && d.description) { self.avcC = copyOf(d.description); self.color = d.colorSpace || {}; } self.chunks.push({ us: c.timestamp, key: c.type === 'key', data: bytesOf(c) }); },
           error: (e) => { if (!viaCanvas) viaCanvas = retry = true; cancel(t('The browser could not create the video. ', 'El navegador no ha podido crear el vídeo. ') + e.message); } });
         self.codec.configure(videoConfig); closing.push(() => self.codec.state !== 'closed' && self.codec.close());
-        self.encode = (frame, timestamp, keyFrame, pos) => {
-          let g; if (brush) { brush.drawImage(frame, ...cropOf(frame.displayWidth, frame.displayHeight, pos), 0, 0, W, H); g = new VideoFrame(canvas, { timestamp }); } else g = new VideoFrame(frame, { timestamp });
+        self.encode = (frame, timestamp, keyFrame, pos, s) => {
+          let g; if (brush) { brush.drawImage(frame, ...cropOf(frame.displayWidth, frame.displayHeight, pos), 0, 0, W, H); if (captions) drawCaptions(brush, captions, s, W, H); g = new VideoFrame(canvas, { timestamp }); } else g = new VideoFrame(frame, { timestamp });
           if (self.codec.state === 'configured') self.codec.encode(g, { keyFrame });
           g.close();
         };
@@ -469,7 +719,7 @@
         const { a, b, pos } = parts[n], part = parts.length > 1 ? t(' (clip ', ' (tramo ') + (n + 1) + t(' of ', ' de ') + parts.length + ')' : '';
         let last = -1, lastKey = -9, held = null, heldTime = 0, stalled = false, safe = a, seen = 0;
         const runs = [], gaps = [];
-        crop = pos; placeCrop();
+        crop = pos; placeCrop(); captions = subs ? layCaptions(brush, a, b, W, H) : null;
         const at = (s) => base + (s - a > 0.008 ? s - a : 0);
         /* starts playing a little before m: the first moments of sound come out broken and are dropped */
         const play = async (m) => {
@@ -480,9 +730,9 @@
           runs.push(run = { m, x: v.currentTime, n: 0, hz: 0, pcm: [], lead: [], base: null });
           v.play(); await playing; stalled = false;
         };
-        const put = (frame, p, fresh) => {
+        const put = (frame, p, fresh, s) => {
           const us = Math.round(p * 1e6), key = fresh || p - lastKey >= 2; if (key) lastKey = p; if (fresh) groups.push(us);
-          live.encode(frame, us, key, pos); frames++;
+          live.encode(frame, us, key, pos, s); frames++;
         };
         /* encodes the frame on screen if it is new. Missing frames are noted down and recovered later */
         const take = () => {
@@ -493,12 +743,12 @@
             const p = step(); seen++;
             if (last < 0) {
               const joined = held ? s - heldTime <= 1.6 * p : s - a < 0.6 * p;
-              if (joined && held && s - a > 0.008) { put(held, base, true); put(frame, at(s), false); } else put(frame, at(s), true);
+              if (joined && held && s - a > 0.008) { put(held, base, true, a); put(frame, at(s), false, s); } else put(frame, at(s), true, Math.max(s, a));
               if (!joined) gaps.push([null, s]);
               if (held) held.close(); held = null;
             } else {
               const gap = s - last > 1.6 * p; if (gap) gaps.push([last, s]);
-              steps.push(s - last); put(frame, at(s), gap);
+              steps.push(s - last); put(frame, at(s), gap, s);
             }
             last = s;
           }
@@ -564,7 +814,7 @@
               if (!patch) patch = makeVideoEncoder();
               const us = Math.round(at(s) * 1e6), frame = new VideoFrame(v);
               if (fresh) groups.push(us);
-              patch.encode(frame, patched.length * 40000, fresh, pos); patched.push({ us, group: fresh ? us : patched[patched.length - 1].group });
+              patch.encode(frame, patched.length * 40000, fresh, pos, Math.max(s, a)); patched.push({ us, group: fresh ? us : patched[patched.length - 1].group });
               frame.close(); fresh = false; frames++; empty = 0; previous = s; due = s + p;
               while (patch.codec.encodeQueueSize > 6 && reason === null) await wait(0.01);
             } else {
@@ -622,16 +872,26 @@
     }
   }
 
+  /* the player shows its subtitles again when another language is chosen there: then they are read again */
+  const languageChanged = () => {
+    const p = player(); if (!subs || job || subsMenu.disabled || !p || !p.getOption || !captionsOn() || adShowing()) return false;
+    const now = p.getOption('captions', 'track'), to = now && now.translationLanguage && now.translationLanguage.languageCode;
+    return !!(now && now.languageCode) && videoId() + '/' + now.languageCode + '/' + (to || '') !== wordsKey;
+  };
   const idTimer = setInterval(() => {
-    if (videoId() === currentId) return;
+    if (videoId() === currentId) { if (languageChanged()) useSubs(subs, true); return; }
+    if (subsMenu.disabled) return;
     currentId = videoId(); if (job) job.cancel(t('You switched to another video.', 'Has cambiado de vídeo.'));
-    clips = []; if (selected) select(null); fill(null); render();
+    clips = []; if (selected) select(null); fill(null); subs = subsMenu.value = ''; words = []; wordsKey = ''; render(); showText();
+    if (favourite) useSubs(favourite, true);
   }, 500);
   const close = () => {
     if (job) job.cancel('');
-    clearInterval(idTimer); clearInterval(previewTimer); clearInterval(cropTimer);
+    clearInterval(idTimer); stopPreview(); clearInterval(cropTimer);
+    for (const x of hiddenTracks) x.mode = 'showing';
+    if (captionsWereOn && !captionsOn() && player() && player().toggleSubtitles) player().toggleSubtitles();
     removeEventListener('scroll', placeCrop, true); shade.remove(); panel.remove();
   };
   panel.addEventListener(ID + '-close', close);
-  summary();
+  restore(); summary(); if (favourite) useSubs(favourite, true);
 })();
